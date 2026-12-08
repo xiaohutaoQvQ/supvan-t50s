@@ -1,0 +1,28 @@
+# 标签打印工作室
+
+这是基于 [supvan-katasymbol-printer-web-ui](https://github.com/khromov/supvan-katasymbol-printer-web-ui) 的中文版本，保留原项目的编辑器及打印协议。原项目许可证和原作者信息见 `LICENSE` 与 `README.md`。
+
+## 本地运行
+
+需要 Node.js 24：
+
+```sh
+npm ci --ignore-scripts
+npm run dev
+```
+
+使用 Chrome 或 Edge 打开终端显示的 HTTPS 地址。Android 手机可以使用 Chrome 打开部署后的 HTTPS 地址，通过蓝牙连接打印机。
+
+## 检查和构建
+
+```sh
+npm run check
+node --import tsx scripts/test-t5080.ts
+npm run build
+```
+
+构建结果位于 `dist/`，可部署到支持 HTTPS 的静态网站托管服务。网页通过浏览器与打印机直接通信。
+
+## 打印机
+
+原项目提供 T50S 支持。此中文版本保留上游打印协议；不同设备和纸张仍需实机验证。
