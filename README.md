@@ -1,6 +1,21 @@
+# 硕方标签打印工作室（汉化版）
+
+本项目是 [khromov/supvan-katasymbol-printer-web-ui](https://github.com/khromov/supvan-katasymbol-printer-web-ui) 的中文汉化版本。感谢原作者 **khromov** 和原项目贡献者的开发与分享。
+
+本版本保留原项目的标签编辑、打印机连接和打印功能，并对主要操作界面和常见提示进行了中文翻译。硕方 T50S 已经实机打印验证；其他型号的兼容性请参考原项目说明并自行测试。
+
+- [中文使用与构建说明](README-zh.md)
+- [原项目及英文文档](https://github.com/khromov/supvan-katasymbol-printer-web-ui)
+- [原项目在线演示](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)（原作者维护，非本汉化版）
+- 许可证：沿用原项目 [MIT License](LICENSE)，保留原版权声明。
+
+以下为原项目的英文说明。
+
+---
+
 # Supvan & Katasymbol web print studio
 
-**[Click here to open the app](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)**
+**[Open the original upstream app](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)**
 
 | Full studio                                                                                                                                                | Quick label (phone)                                                                                                                                                                      |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
