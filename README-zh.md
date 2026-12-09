@@ -2,6 +2,11 @@
 
 这是基于 [supvan-katasymbol-printer-web-ui](https://github.com/khromov/supvan-katasymbol-printer-web-ui) 的中文版本，保留原项目的编辑器及打印协议。原项目许可证和原作者信息见 `LICENSE` 与 `README.md`。
 
+## 在线使用
+
+- [打开汉化版标签打印工作室](https://xiaohutaoqvq.github.io/supvan-t50s/)
+- [打开原项目在线演示](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)
+
 ## 本地运行
 
 需要 Node.js 24：

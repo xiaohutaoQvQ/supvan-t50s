@@ -4,6 +4,7 @@
 
 本版本保留原项目的标签编辑、打印机连接和打印功能，并对主要操作界面和常见提示进行了中文翻译。硕方 T50S 已经实机打印验证；其他型号的兼容性请参考原项目说明并自行测试。
 
+- [打开汉化版标签打印工作室](https://xiaohutaoqvq.github.io/supvan-t50s/)
 - [中文使用与构建说明](README-zh.md)
 - [原项目及英文文档](https://github.com/khromov/supvan-katasymbol-printer-web-ui)
 - [原项目在线演示](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)（原作者维护，非本汉化版）
