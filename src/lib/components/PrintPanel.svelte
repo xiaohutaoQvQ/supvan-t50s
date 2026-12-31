@@ -7,7 +7,8 @@
 	import { printer } from '../stores/printer.svelte';
 	import { renderBitmap, bitmapToCanvas } from '../design/render';
 	import { familyOptions } from '../printer/options';
-	import type { DesignElement } from '../design/model';
+	import { fromBitmap, rotate, toBitmap } from '../printer/bitmap';
+	import { barcodeError, type DesignElement } from '../design/model';
 	import type { LabelSpec } from '../printer/types';
 
 	let rendering = $state(false);
@@ -34,25 +35,31 @@
 		return cuts && !cuts.some((c) => c.value === editor.cutType) ? cuts[0].value : editor.cutType;
 	});
 
+	/** `bmp` is the design as edited, `printBmp` the same dots in the label's own frame. */
 	async function render() {
 		const label = $state.snapshot(editor.label) as LabelSpec;
+		const view = $state.snapshot(editor.view) as LabelSpec;
+		const turned = editor.turned;
 		const size = printer.canvasSize(label);
 		const design = { elements: $state.snapshot(editor.elements) as DesignElement[] };
-		return { label, bmp: await renderBitmap(design, label.lengthMm, label.widthMm, size.width, size.height, printer.dpmm) };
+		const bmp = await renderBitmap(design, view.lengthMm, view.widthMm, turned ? size.height : size.width, turned ? size.width : size.height, printer.dpmm);
+		// Edited in the other orientation: turn the dots back onto the label just before printing.
+		return { view, label, bmp, printBmp: turned ? toBitmap(rotate(fromBitmap(bmp), 90)) : bmp };
 	}
 
 	async function print() {
 		done = false;
 		rendering = true;
 		try {
-			const { label, bmp } = await render();
+			const { label, printBmp } = await render();
 			rendering = false;
-			await printer.print([bmp], label, {
+			await printer.print([printBmp], label, {
 				density: opts.density ? density : 4,
 				copies: editor.copies,
 				cutType: opts.cutTypes ? cutType : undefined,
 				offsetX,
-				offsetY
+				offsetY,
+				hasBarcode: editor.elements.some((el) => el.type === 'barcode' && !barcodeError(el, printer.dpmm))
 			});
 			done = true;
 			clearTimeout(doneTimer);
@@ -65,12 +72,12 @@
 	}
 
 	async function downloadPng() {
-		const { label, bmp } = await render();
+		const { view, bmp } = await render();
 		const c = document.createElement('canvas');
 		bitmapToCanvas(bmp, c, [0, 0, 0]);
 		const a = document.createElement('a');
 		a.href = c.toDataURL('image/png');
-		a.download = `label-${label.lengthMm}x${label.widthMm}mm.png`;
+		a.download = `label-${view.lengthMm}x${view.widthMm}mm.png`;
 		a.click();
 	}
 
@@ -86,6 +93,7 @@
 	const offsetY = $derived(clampOffset(editor.offsetY));
 	const offsetMm = (v: number) => ((v * opts.offset.dots) / printer.dpmm).toFixed(1);
 	const warnings = $derived(printer.status?.warnings ?? []);
+	const badBarcodes = $derived(editor.elements.filter((el) => barcodeError(el, printer.dpmm)).length);
 </script>
 
 <section class="block">
@@ -129,6 +137,9 @@
 	{#each warnings as msg (msg)}
 		<div class="note warn"><Icon svg={TriangleAlert} size={15} /> {msg}</div>
 	{/each}
+	{#if badBarcodes}
+		<div class="note warn"><Icon svg={TriangleAlert} size={15} /> {badBarcodes} 个条形码存在问题，不会被打印。</div>
+	{/if}
 	{#if printer.error && printer.connected}
 		<div class="note err"><Icon svg={CircleAlert} size={15} /> {printer.error}</div>
 	{/if}

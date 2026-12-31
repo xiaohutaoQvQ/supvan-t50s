@@ -1,19 +1,24 @@
 <script lang="ts">
-	import { Circle, Image, Minus, QrCode, Square, Type } from 'lucide-static';
+	import { Barcode, Circle, Image, Minus, QrCode, Square, Table, Type } from 'lucide-static';
 	import Icon from './Icon.svelte';
 	import IconPicker from './IconPicker.svelte';
 	import { editor } from '../stores/editor.svelte';
-	import { makeIcon, makeImage, makeQr, makeShape, makeText, placeFree, type DesignElement } from '../design/model';
+	import { makeBarcode, makeIcon, makeImage, makeQr, makeRingText, makeShape, makeTable, makeText, placeFree, type DesignElement } from '../design/model';
+
+	/** A letter on top of a curve; Lucide has no icon for text on a path. */
+	const RING_TEXT =
+		'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5V3h8v2"/><path d="M12 3v8"/><path d="M3 21a9 6 0 0 1 18 0"/></svg>';
 
 	let picker = $state<IconPicker>();
 	let fileInput: HTMLInputElement;
 
-	const W = $derived(editor.label.lengthMm);
-	const H = $derived(editor.label.widthMm);
+	// The label as shown in the editor (turned when edited in the other orientation).
+	const W = $derived(editor.view.lengthMm);
+	const H = $derived(editor.view.widthMm);
 
 	/** Add an element in the least crowded spot of the label's safe area. */
 	function addFree(el: DesignElement, focus = false) {
-		const p = editor.label.padding;
+		const p = editor.view.padding;
 		const area = { x: p.left, y: p.top, w: W - p.left - p.right, h: H - p.top - p.bottom };
 		const others = editor.elements.filter((e) => !(e.type === 'shape' && e.shape !== 'line' && !e.fill));
 		editor.add(placeFree(el, others, area), focus);
@@ -62,6 +67,9 @@
 			<button class="add" onclick={() => addFree(makeText(W, H), true)}>
 				<Icon svg={Type} size={18} /><span>文字</span>
 			</button>
+			<button class="add" onclick={() => editor.add(makeRingText(W, H, editor.view.padding), true)} title="沿椭圆排列文字，适合圆形标签">
+				<Icon svg={RING_TEXT} size={18} /><span>环形文字</span>
+			</button>
 			<button class="add" onclick={() => editor.add(makeShape(W, H, 'rect'))}>
 				<Icon svg={Square} size={18} /><span>矩形</span>
 			</button>
@@ -74,8 +82,14 @@
 			<button class="add" onclick={() => addFree(makeQr(W, H), true)}>
 				<Icon svg={QrCode} size={18} /><span>二维码</span>
 			</button>
+			<button class="add" onclick={() => addFree(makeBarcode(W, H), true)}>
+				<Icon svg={Barcode} size={18} /><span>条形码</span>
+			</button>
 			<button class="add" onclick={() => fileInput.click()}>
 				<Icon svg={Image} size={18} /><span>图片</span>
+			</button>
+			<button class="add" onclick={() => addFree(makeTable(W, H))}>
+				<Icon svg={Table} size={18} /><span>表格</span>
 			</button>
 		</div>
 		<input type="file" accept="image/*" bind:this={fileInput} onchange={onFile} hidden />

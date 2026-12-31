@@ -1,12 +1,14 @@
 <script lang="ts">
-	import { Maximize, Minus, Plus, Redo2, Undo2, Grid3x3, Sparkles } from 'lucide-static';
+	import { Maximize, Minus, Plus, Redo2, TriangleAlert, Undo2, Grid3x3, Sparkles, RectangleHorizontal, RectangleVertical } from 'lucide-static';
 	import { onMount } from 'svelte';
 	import Icon from './Icon.svelte';
 	import { editor } from '../stores/editor.svelte';
 	import { printer } from '../stores/printer.svelte';
-	import { bitmapToCanvas, prepareAssets, renderBitmap, renderDesign } from '../design/render';
+	import { templates } from '../stores/templates.svelte';
+	import { bitmapToCanvas, isOnText, prepareAssets, renderBitmap, renderDesign } from '../design/render';
 	import { labelShape } from '../catalog';
-	import type { DesignElement } from '../design/model';
+	import { barcodeError, cellAt, contentSize, tableEdges, type DesignElement, type TableElement } from '../design/model';
+	import type { LabelSpec } from '../printer/types';
 
 	type Mode = 'dots' | 'smooth';
 	const MODE_KEY = 'katasymbol-web:stage-mode';
@@ -16,6 +18,7 @@
 	let zoom = $state<number | 'fit'>('fit');
 	let mode = $state<Mode>(readMode());
 	let canvas: HTMLCanvasElement;
+	let paper: HTMLDivElement;
 	let guides = $state<{ v: number[]; h: number[] }>({ v: [], h: [] });
 
 	function readMode(): Mode {
@@ -35,27 +38,31 @@
 		}
 	}
 
-	const W = $derived(editor.label.lengthMm);
-	const H = $derived(editor.label.widthMm);
+	// Everything on the stage is in the editor's frame, which may be the label turned (orientation).
+	const W = $derived(editor.view.lengthMm);
+	const H = $derived(editor.view.widthMm);
 	const fitScale = $derived.by(() => {
 		const small = cw < 640;
 		return Math.max(1, Math.min((cw - (small ? 40 : 96)) / W, (ch - (small ? 96 : 120)) / H));
 	});
 	const scale = $derived(zoom === 'fit' ? fitScale : zoom);
 	const shape = $derived(labelShape(editor.label));
-	const pad = $derived(editor.label.padding);
+	const pad = $derived(editor.view.padding);
 
 	/** Strips the print head cannot reach, shaded on the label. */
-	const deadZones = $derived(printer.unprintable(editor.label));
+	const deadZones = $derived(printer.unprintable(editor.view));
 
 	// Render whenever the design, label, mode or zoom changes.
 	let token = 0;
 	$effect(() => {
 		const design = { elements: $state.snapshot(editor.elements) as DesignElement[] };
-		const label = $state.snapshot(editor.label);
+		const label = $state.snapshot(editor.view) as LabelSpec;
+		const turned = editor.turned;
 		const m = mode;
 		const s = scale;
-		const size = printer.canvasSize(label);
+		const full = printer.canvasSize($state.snapshot(editor.label) as LabelSpec);
+		// The printed dots, seen in the editor's frame (PrintPanel turns them back for printing).
+		const size = turned ? { width: full.height, height: full.width } : full;
 		const dpmm = printer.dpmm;
 		const my = ++token;
 		requestAnimationFrame(async () => {
@@ -69,7 +76,7 @@
 				const dpr = Math.min(3, window.devicePixelRatio || 1);
 				canvas.width = Math.round(label.lengthMm * s * dpr);
 				canvas.height = Math.round(label.widthMm * s * dpr);
-				renderDesign(canvas.getContext('2d')!, design, label.lengthMm, label.widthMm, s * dpr);
+				renderDesign(canvas.getContext('2d')!, design, label.lengthMm, label.widthMm, s * dpr, dpmm);
 			}
 		});
 	});
@@ -85,6 +92,120 @@
 		orig: { x: number; y: number; w: number; h: number };
 		moved: boolean;
 	} | null = null;
+
+	/** A table column/row border being dragged: sizes in mm along the table's own axes. */
+	let divider: {
+		id: string;
+		axis: 'col' | 'row';
+		i: number;
+		startX: number;
+		startY: number;
+		rotation: number;
+		orig: number[];
+		moved: boolean;
+	} | null = null;
+
+	/** Screen movement (mm) turned into the element's unrotated axes. */
+	function toLocal(dx: number, dy: number, rotation: number) {
+		const a = (rotation * Math.PI) / 180;
+		return { x: dx * Math.cos(a) + dy * Math.sin(a), y: -dx * Math.sin(a) + dy * Math.cos(a) };
+	}
+
+	const sizes = (weights: number[], total: number) => {
+		const e = tableEdges(weights, total);
+		return weights.map((_, i) => e[i + 1] - e[i]);
+	};
+
+	function startDivider(e: PointerEvent, el: TableElement, axis: 'col' | 'row', i: number) {
+		if (e.button !== 0) return;
+		e.stopPropagation();
+		const box = contentSize(el);
+		divider = {
+			id: el.id,
+			axis,
+			i,
+			startX: e.clientX,
+			startY: e.clientY,
+			rotation: el.rotation,
+			orig: axis === 'col' ? sizes(el.colWidths, box.w) : sizes(el.rowHeights, box.h),
+			moved: false
+		};
+		try {
+			(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+		} catch {
+			// See startDrag.
+		}
+	}
+
+	function moveDivider(e: PointerEvent) {
+		const d = divider!;
+		const local = toLocal((e.clientX - d.startX) / scale, (e.clientY - d.startY) / scale, d.rotation);
+		if (!d.moved) {
+			editor.checkpoint();
+			d.moved = true;
+		}
+		const a = d.orig[d.i - 1];
+		const b = d.orig[d.i];
+		// Neither side goes below 1 mm, or below its own size if it is already smaller (many rows on
+		// a narrow tape): a fixed 1 mm there would push the other side negative.
+		const min = Math.min(1, a, b);
+		const delta = Math.max(min - a, Math.min(b - min, d.axis === 'col' ? local.x : local.y));
+		const next = [...d.orig];
+		next[d.i - 1] = a + delta;
+		next[d.i] = b - delta;
+		editor.update(d.id, d.axis === 'col' ? { colWidths: next } : { rowHeights: next }, false);
+	}
+
+	/** Select the table cell under a click (client coordinates) and send typing to it. */
+	function pickCell(el: TableElement, clientX: number, clientY: number) {
+		const rect = paper.getBoundingClientRect();
+		const box = contentSize(el);
+		const p = toLocal((clientX - rect.left) / scale - (el.x + el.w / 2), (clientY - rect.top) / scale - (el.y + el.h / 2), el.rotation);
+		// The cell whose edges enclose v; on or past the last edge that is the last cell, not the first.
+		const find = (edges: number[], v: number) => {
+			const i = edges.findIndex((x) => x > v);
+			return i < 0 ? edges.length - 2 : Math.max(0, i - 1);
+		};
+		const xs = tableEdges(el.colWidths, box.w);
+		const ys = tableEdges(el.rowHeights, box.h);
+		const hit = cellAt(el, find(ys, p.y + box.h / 2), find(xs, p.x + box.w / 2));
+		if (!hit) return;
+		editor.tableCell = { id: el.id, r: hit.r, c: hit.c };
+		editor.cellFocusRequest++;
+	}
+
+	/** The selected table cell's rect in the table's own (unrotated) frame, in mm. */
+	function cellRect(el: TableElement) {
+		const sel = editor.tableCell;
+		if (!sel || sel.id !== el.id) return null;
+		const hit = cellAt(el, sel.r, sel.c);
+		if (!hit) return null;
+		const box = contentSize(el);
+		const xs = tableEdges(el.colWidths, box.w);
+		const ys = tableEdges(el.rowHeights, box.h);
+		return { x: xs[hit.c], y: ys[hit.r], w: xs[hit.c + hit.cs] - xs[hit.c], h: ys[hit.r + hit.rs] - ys[hit.r] };
+	}
+
+	/**
+	 * The element a press on `el`'s box is for. Text round an ellipse leaves most of its box empty,
+	 * often with other elements in the middle or a second text along the other side, so a press beside
+	 * the text goes to what is under it there, if anything.
+	 */
+	function pressed(e: PointerEvent, el: DesignElement): DesignElement {
+		const rect = paper.getBoundingClientRect();
+		const x = (e.clientX - rect.left) / scale;
+		const y = (e.clientY - rect.top) / scale;
+		const hit = (o: DesignElement) => {
+			if (x < o.x || x > o.x + o.w || y < o.y || y > o.y + o.h) return false;
+			// White on black covers its whole box, and empty text has nothing else to press.
+			if (o.type !== 'text' || o.path !== 'ellipse' || o.invert || !o.text.trim()) return true;
+			const box = contentSize(o);
+			const p = toLocal(x - (o.x + o.w / 2), y - (o.y + o.h / 2), o.rotation);
+			return isOnText(o, p.x + box.w / 2, p.y + box.h / 2, 1);
+		};
+		const below = editor.elements.slice(0, editor.elements.indexOf(el) + 1).reverse();
+		return below.find(hit) ?? el;
+	}
 
 	const keepsAspect = (el: DesignElement) => el.type === 'icon' || el.type === 'qr' || el.type === 'image';
 
@@ -107,6 +228,7 @@
 	}
 
 	function onMove(e: PointerEvent) {
+		if (divider) return moveDivider(e);
 		if (!drag) return;
 		const el = editor.elements.find((x) => x.id === drag!.id);
 		if (!el) return;
@@ -173,13 +295,23 @@
 		guides = { v: gv, h: gh };
 	}
 
-	function endDrag() {
+	function endDrag(e?: PointerEvent) {
+		if (divider) {
+			divider = null;
+			return;
+		}
+		if (drag && !drag.moved && e?.type === 'pointerup') {
+			const el = editor.elements.find((x) => x.id === drag!.id);
+			if (el?.type === 'table' && drag.kind === 'move') pickCell(el, e.clientX, e.clientY);
+		}
 		if (drag?.moved) editor.persist();
 		drag = null;
 		guides = { v: [], h: [] };
 	}
 
 	function onKey(e: KeyboardEvent) {
+		// The templates dialog covers the stage: Delete, arrows or undo there are not for the design behind it.
+		if (templates.open) return;
 		const t = e.target as HTMLElement;
 		if (t.closest('input, textarea, select, [contenteditable]')) return;
 		const mod = e.metaKey || e.ctrlKey;
@@ -222,6 +354,10 @@
 		} else if (e.key === 'Enter' && el.type === 'text') {
 			e.preventDefault();
 			editor.focusRequest++;
+		} else if (e.key === 'Enter' && el.type === 'table') {
+			e.preventDefault();
+			if (editor.tableCell?.id !== el.id) editor.tableCell = { id: el.id, r: 0, c: 0 };
+			editor.cellFocusRequest++;
 		}
 	}
 
@@ -242,6 +378,7 @@
 	<div class="viewport" onpointerdown={() => (editor.selectedId = null)}>
 		<div
 			class="paper"
+			bind:this={paper}
 			class:rounded={shape === 'rounded'}
 			class:round={shape === 'round'}
 			style:width="{W * scale}px"
@@ -289,20 +426,50 @@
 
 			<div class="overlay" onpointermove={onMove} onpointerup={endDrag} onpointercancel={endDrag}>
 				{#each editor.elements as el (el.id)}
+					{@const broken = barcodeError(el, printer.dpmm)}
 					<div
 						class="box"
+						class:broken
 						class:selected={el.id === editor.selectedId}
 						style:left="{el.x * scale}px"
 						style:top="{el.y * scale}px"
 						style:width="{el.w * scale}px"
 						style:height="{el.h * scale}px"
-						onpointerdown={(e) => startDrag(e, el, 'move')}
-						ondblclick={() => el.type === 'text' && editor.focusRequest++}
+						onpointerdown={(e) => startDrag(e, pressed(e, el), 'move')}
+						ondblclick={() => editor.selected?.type === 'text' && editor.focusRequest++}
 						role="button"
 						tabindex="-1"
 						aria-label="{el.type} element"
+						title={broken}
 					>
+						{#if broken}
+							<!-- Only on screen: nothing of it is printed. -->
+							<div class="broken-note"><Icon svg={TriangleAlert} size={16} /><span>{broken}</span></div>
+						{/if}
 						{#if el.id === editor.selectedId}
+							{#if el.type === 'table'}
+								{@const box = contentSize(el)}
+								{@const xs = tableEdges(el.colWidths, box.w)}
+								{@const ys = tableEdges(el.rowHeights, box.h)}
+								{@const cell = cellRect(el)}
+								<!-- The table's own frame, turned with the element, for cell and border handles. -->
+								<div
+									class="table-frame"
+									style:width="{box.w * scale}px"
+									style:height="{box.h * scale}px"
+									style:transform="translate(-50%, -50%) rotate({el.rotation}deg)"
+								>
+									{#if cell}
+										<div class="cell-sel" style:left="{cell.x * scale}px" style:top="{cell.y * scale}px" style:width="{cell.w * scale}px" style:height="{cell.h * scale}px"></div>
+									{/if}
+									{#each xs.slice(1, -1) as x, i (i)}
+										<span class="divider col" style:left="{x * scale}px" onpointerdown={(e) => startDivider(e, el, 'col', i + 1)} title="拖动调整列宽"></span>
+									{/each}
+									{#each ys.slice(1, -1) as y, i (i)}
+										<span class="divider row" style:top="{y * scale}px" onpointerdown={(e) => startDivider(e, el, 'row', i + 1)} title="拖动调整行高"></span>
+									{/each}
+								</div>
+							{/if}
 							{#each HANDLES as hd (hd)}
 								<span class="handle {hd}" onpointerdown={(e) => startDrag(e, el, hd)}></span>
 							{/each}
@@ -322,13 +489,25 @@
 			<button class="btn sm icon ghost" onclick={() => editor.undo()} disabled={!editor.canUndo} title="撤销 (⌘Z)"><Icon svg={Undo2} size={15} /></button>
 			<button class="btn sm icon ghost" onclick={() => editor.redo()} disabled={!editor.canRedo} title="重做 (⇧⌘Z)"><Icon svg={Redo2} size={15} /></button>
 		</div>
-		<div class="segmented mode">
-			<button class:on={mode === 'dots'} onclick={() => setMode('dots')} title="预览实际打印点阵">
-				<Icon svg={Grid3x3} size={14} /> 打印点阵
-			</button>
-			<button class:on={mode === 'smooth'} onclick={() => setMode('smooth')} title="平滑预览">
-				<Icon svg={Sparkles} size={14} /> 平滑预览
-			</button>
+		<!-- How the label is shown: orientation and preview mode, as one control in the middle. -->
+		<div class="view">
+			<div class="segmented orient">
+				<button class:on={editor.orientation === 'portrait'} onclick={() => editor.setOrientation('portrait')} title="竖向编辑标签" aria-label="竖向">
+					<Icon svg={RectangleVertical} size={15} />
+				</button>
+				<button class:on={editor.orientation === 'landscape'} onclick={() => editor.setOrientation('landscape')} title="横向编辑标签" aria-label="横向">
+					<Icon svg={RectangleHorizontal} size={15} />
+				</button>
+			</div>
+			<span class="sep"></span>
+			<div class="segmented mode">
+				<button class:on={mode === 'dots'} onclick={() => setMode('dots')} title="预览实际打印点阵">
+					<Icon svg={Grid3x3} size={14} /> 打印点阵
+				</button>
+				<button class:on={mode === 'smooth'} onclick={() => setMode('smooth')} title="平滑预览">
+					<Icon svg={Sparkles} size={14} /> 平滑预览
+				</button>
+			</div>
 		</div>
 		<div class="row">
 			<button class="btn sm icon ghost zoom-out" onclick={() => zoomBy(1 / 1.25)} title="缩小"><Icon svg={Minus} size={15} /></button>
@@ -436,6 +615,27 @@
 		outline-color: color-mix(in oklab, var(--select), transparent 40%);
 	}
 
+	.box.broken {
+		outline-color: #c2362b;
+	}
+
+	.broken-note {
+		position: absolute;
+		inset: 0;
+		display: flex;
+		align-items: center;
+		justify-content: center;
+		gap: 6px;
+		padding: 2px 6px;
+		overflow: hidden;
+		/* The same in the dark theme: it lies on the label, which stays white. */
+		background: #fbe5e2;
+		color: #c2362b;
+		font-size: 12px;
+		line-height: 1.3;
+		pointer-events: none;
+	}
+
 	.box.selected {
 		outline: 1.5px solid var(--select);
 	}
@@ -479,8 +679,9 @@
 		left: 12px;
 		right: 12px;
 		bottom: 12px;
-		display: flex;
-		justify-content: space-between;
+		/* Equal side columns keep the middle control in the centre of the stage. */
+		display: grid;
+		grid-template-columns: 1fr auto 1fr;
 		align-items: center;
 		gap: 8px;
 		pointer-events: none;
@@ -494,8 +695,75 @@
 		padding: 3px;
 	}
 
-	.mode {
+	.toolbar > :first-child {
+		justify-self: start;
+	}
+
+	.toolbar > :last-child {
+		justify-self: end;
+	}
+
+	.view {
+		display: flex;
+		align-items: center;
+		gap: 3px;
+	}
+
+	.view .segmented {
+		padding: 0;
 		border: 0;
+		background: transparent;
+	}
+
+	.sep {
+		align-self: stretch;
+		width: 1px;
+		margin: 5px 2px;
+		background: var(--line);
+	}
+
+	.orient button {
+		padding: 0 8px;
+	}
+
+	.table-frame {
+		position: absolute;
+		left: 50%;
+		top: 50%;
+		pointer-events: none;
+	}
+
+	.cell-sel {
+		position: absolute;
+		outline: 2px solid var(--select);
+		outline-offset: -2px;
+		background: color-mix(in oklab, var(--select), transparent 88%);
+	}
+
+	.divider {
+		position: absolute;
+		pointer-events: auto;
+		touch-action: none;
+	}
+
+	.divider.col {
+		top: 0;
+		bottom: 0;
+		width: 9px;
+		margin-left: -4.5px;
+		cursor: col-resize;
+	}
+
+	.divider.row {
+		left: 0;
+		right: 0;
+		height: 9px;
+		margin-top: -4.5px;
+		cursor: row-resize;
+	}
+
+	.divider:hover {
+		background: color-mix(in oklab, var(--select), transparent 60%);
 	}
 
 	.mode button {

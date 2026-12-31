@@ -1,8 +1,9 @@
 <script lang="ts">
-	import { Battery, BatteryFull, BatteryLow, BatteryMedium, BatteryCharging, Bluetooth, CircleAlert, Loader, Tag, Unplug, TriangleAlert, Usb, X, Zap } from 'lucide-static';
+	import { Battery, BatteryFull, BatteryLow, BatteryMedium, BatteryCharging, Bluetooth, CircleAlert, FolderOpen, Loader, Tag, Unplug, TriangleAlert, Usb, X, Zap } from 'lucide-static';
 	import Icon from './Icon.svelte';
 	import { printer } from '../stores/printer.svelte';
 	import { mode } from '../stores/mode.svelte';
+	import { templates } from '../stores/templates.svelte';
 	import { detectPlatform } from '../platform';
 
 	const platform = detectPlatform();
@@ -37,6 +38,7 @@
 	</div>
 
 	<div class="conn">
+		<button class="btn sm" onclick={() => (templates.open = true)} title="保存设计或打开模板"><Icon svg={FolderOpen} size={14} /> 模板</button>
 		<button class="btn sm" onclick={() => mode.choose('quick')} title="切换到快速标签"><Icon svg={Zap} size={14} /> 快速标签</button>
 		{#if !printer.supported && !printer.bluetoothSupported}
 			<span class="pill err unsupported" title="请使用 Chrome 或 Edge；iPhone/iPad 请使用 Bluefy">

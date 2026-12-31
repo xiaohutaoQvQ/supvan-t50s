@@ -1,7 +1,9 @@
 import qrcode from 'qrcode-generator';
 import type { Bitmap } from '../printer/types';
+import { barcodeFont, drawBarcode, layoutBarcode } from './barcode';
+import { hitsText, isShaped, shapeText } from './curve';
 import { drawIcon, loadIcons } from './icons';
-import { PT_TO_MM, type Design, type DesignElement, type ImageElement, type TextElement } from './model';
+import { PT_TO_MM, barcodeError, contentSize, tableCells, tableEdges, type Design, type DesignElement, type ImageElement, type TableElement, type TextElement } from './model';
 
 const images = new Map<string, HTMLImageElement>();
 
@@ -10,8 +12,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 	if (cached?.complete) return Promise.resolve(cached);
 	return new Promise((resolve, reject) => {
 		const img = cached ?? new Image();
-		img.onload = () => resolve(img);
-		img.onerror = reject;
+		// Listeners, not onload/onerror: a design can use the same image twice, and a second call
+		// while it is still loading must not replace the first call's handlers and leave it waiting.
+		img.addEventListener('load', () => resolve(img), { once: true });
+		img.addEventListener('error', reject, { once: true });
 		if (!cached) {
 			img.src = src;
 			images.set(src, img);
@@ -19,14 +23,18 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 	});
 }
 
-const fontSpec = (el: TextElement, px: number) =>
+const fontSpec = (el: Pick<TextElement, 'font' | 'bold'> & { italic?: boolean }, px: number) =>
 	`${el.italic ? 'italic ' : ''}${el.bold ? 700 : 400} ${px}px "${el.font}", system-ui, sans-serif`;
 
 /** Make sure fonts, icons and images used by the design are ready for synchronous drawing. */
 export async function prepareAssets(design: Design): Promise<void> {
 	const jobs: Promise<unknown>[] = [];
 	for (const el of design.elements) {
-		if (el.type === 'text') jobs.push(document.fonts.load(fontSpec(el, 20), el.text || 'A'));
+		// Lines are placed by the font's "Hg" whatever they say (verticalLayout; curve.ts goes by the
+		// "H"). Fonts load by character range, so text the font lacks, e.g. Hebrew, wouldn't load it.
+		if (el.type === 'text') jobs.push(document.fonts.load(fontSpec(el, 20), `Hg${el.text}`));
+		else if (el.type === 'table') jobs.push(document.fonts.load(fontSpec(el, 20), `Hg${el.cells.flat().map((c) => c.text).join('')}`));
+		else if (el.type === 'barcode') jobs.push(document.fonts.load(barcodeFont(20), '0'));
 		else if (el.type === 'icon') jobs.push(loadIcons());
 		else if (el.type === 'image') jobs.push(loadImage(el.src).catch(() => {}));
 	}
@@ -149,8 +157,60 @@ function emojiRuns(line: string): { text: string; emoji: boolean }[] {
 	return out;
 }
 
+/** Draws a run of text at a pen position, its emoji to `tone` when given. Returns true if it drew any there. */
+function fillRuns(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, tone?: CanvasRenderingContext2D) {
+	if (!tone || !EMOJI.test(text)) {
+		ctx.fillText(text, x, y);
+		return false;
+	}
+	let drewTone = false;
+	for (const run of emojiRuns(text)) {
+		(run.emoji ? tone : ctx).fillText(run.text, x, y);
+		x += ctx.measureText(run.text).width;
+		drewTone ||= run.emoji;
+	}
+	return drewTone;
+}
+
+const textTools = { setFont: (ctx: CanvasRenderingContext2D, el: TextElement, px: number) => void (ctx.font = fontSpec(el, px)), wrap };
+
+/** Tilted and curved text, see curve.ts. */
+function drawShapedText(ctx: CanvasRenderingContext2D, el: TextElement, w: number, h: number, scale: number, ink: string, tone?: CanvasRenderingContext2D) {
+	const { px, pieces, underlines } = shapeText(ctx, el, w, h, scale, textTools);
+	const layers = tone ? [ctx, tone] : [ctx];
+	for (const c of layers) {
+		c.font = fontSpec(el, px);
+		c.fillStyle = ink;
+		c.textBaseline = 'alphabetic';
+	}
+	let drewTone = false;
+	for (const p of pieces) {
+		for (const c of layers) {
+			c.save();
+			if (p.clip) {
+				c.beginPath();
+				for (const [x, y] of p.clip) c.lineTo(x, y);
+				c.clip();
+			}
+			c.translate(p.x, p.y);
+			c.rotate(p.angle);
+		}
+		if (fillRuns(ctx, p.text, 0, 0, tone)) drewTone = true;
+		for (const c of layers) c.restore();
+	}
+	ctx.strokeStyle = ink;
+	for (const { points, thickness } of underlines) {
+		ctx.lineWidth = thickness;
+		ctx.beginPath();
+		for (const [x, y] of points) ctx.lineTo(x, y);
+		ctx.stroke();
+	}
+	return drewTone;
+}
+
 /** Draws text; emoji go to `tone` (when given) so they can be dithered. Returns true if it drew any. */
 function drawText(ctx: CanvasRenderingContext2D, el: TextElement, w: number, h: number, scale: number, ink: string, tone?: CanvasRenderingContext2D) {
+	if (isShaped(el)) return drawShapedText(ctx, el, w, h, scale, ink, tone);
 	const { lines, px, lineH } = layoutText(ctx, el, w, h, scale);
 	ctx.font = fontSpec(el, px);
 	ctx.fillStyle = ink;
@@ -166,14 +226,7 @@ function drawText(ctx: CanvasRenderingContext2D, el: TextElement, w: number, h: 
 		// Align by ink, so overhanging glyphs stay inside the box and script fonts center visually.
 		const inkX = inkExtent(ctx, line);
 		const x = el.align === 'left' ? inkX.left : el.align === 'right' ? w - inkX.right : (w - inkX.width) / 2 + inkX.left;
-		if (tone && EMOJI.test(line)) {
-			let cx = x;
-			for (const run of emojiRuns(line)) {
-				(run.emoji ? tone : ctx).fillText(run.text, cx, y);
-				cx += ctx.measureText(run.text).width;
-				drewTone ||= run.emoji;
-			}
-		} else ctx.fillText(line, x, y);
+		if (fillRuns(ctx, line, x, y, tone)) drewTone = true;
 		if (el.underline && line) {
 			const t = Math.max(1, px * 0.07);
 			ctx.fillRect(x - inkX.left, y + px * 0.12, inkX.width, t);
@@ -201,10 +254,92 @@ function drawQr(ctx: CanvasRenderingContext2D, value: string, w: number, h: numb
 		for (let c = 0; c < n; c++) if (qr.isDark(r, c)) ctx.fillRect(ox + c * mod, oy + r * mod, mod + 0.01, mod + 0.01);
 }
 
+/**
+ * Maps local lengths to whole device pixels, so lines drawn with it print with even, crisp edges.
+ * Elements only turn in quarter turns, so each local axis runs along one device axis.
+ */
+function pixelGrid(ctx: CanvasRenderingContext2D) {
+	const t = ctx.getTransform();
+	const xOnX = Math.abs(t.a) >= Math.abs(t.b);
+	const yOnY = Math.abs(t.d) >= Math.abs(t.c);
+	const sx = xOnX ? t.a : t.b;
+	const ox = xOnX ? t.e : t.f;
+	const sy = yOnY ? t.d : t.c;
+	const oy = yOnY ? t.f : t.e;
+	return {
+		x: (v: number) => (Math.round(ox + v * sx) - ox) / sx,
+		y: (v: number) => (Math.round(oy + v * sy) - oy) / sy,
+		/** A line thickness, at least one device pixel. */
+		thickness: (v: number) => Math.max(1, Math.round(v * Math.abs(sx))) / Math.abs(sx)
+	};
+}
+
+function drawTable(ctx: CanvasRenderingContext2D, el: TableElement, w: number, h: number, scale: number, ink: string) {
+	const xs = tableEdges(el.colWidths, w);
+	const ys = tableEdges(el.rowHeights, h);
+	const grid = pixelGrid(ctx);
+	const t = el.border ? grid.thickness(Math.max(0.05, el.borderWidth) * scale) : 0;
+	// Outer lines sit inside the box; inner lines are centred on the cell edge.
+	const lineX = (v: number) => (v <= 1e-6 ? grid.x(0) : v >= w - 1e-6 ? grid.x(w) - t : grid.x(v - t / 2));
+	const lineY = (v: number) => (v <= 1e-6 ? grid.y(0) : v >= h - 1e-6 ? grid.y(h) - t : grid.y(v - t / 2));
+	const px = el.size * PT_TO_MM * scale;
+	const lineH = px * 1.15;
+	const pad = Math.max(0, el.padding) * scale;
+	ctx.fillStyle = ink;
+	for (const { r, c, rs, cs, cell } of tableCells(el)) {
+		const x0 = xs[c];
+		const x1 = xs[c + cs];
+		const y0 = ys[r];
+		const y1 = ys[r + rs];
+		if (t) {
+			const lx = lineX(x0);
+			const rx = lineX(x1);
+			const ty = lineY(y0);
+			const by = lineY(y1);
+			ctx.fillRect(lx, ty, rx + t - lx, t);
+			ctx.fillRect(lx, by, rx + t - lx, t);
+			ctx.fillRect(lx, ty, t, by + t - ty);
+			ctx.fillRect(rx, ty, t, by + t - ty);
+		}
+		if (!cell.text) continue;
+		// Padding counts from the line's inner edge: a whole line on the table's outside, half of
+		// one between cells. A single inset would put text on an outer edge under the border.
+		const left = pad + (c === 0 ? t : t / 2);
+		const right = pad + (c + cs === xs.length - 1 ? t : t / 2);
+		const top = pad + (r === 0 ? t : t / 2);
+		const bottom = pad + (r + rs === ys.length - 1 ? t : t / 2);
+		const cw = x1 - x0 - left - right;
+		const ch = y1 - y0 - top - bottom;
+		if (cw <= 0 || ch <= 0) continue;
+		ctx.save();
+		ctx.beginPath();
+		ctx.rect(x0 + left, y0 + top, cw, ch);
+		ctx.clip();
+		ctx.font = fontSpec(el, px);
+		ctx.textBaseline = 'alphabetic';
+		const { lines } = wrap(ctx, cell.text, cw);
+		let y = y0 + top + verticalLayout(ctx, lines, px, lineH, ch, el.valign).baseline;
+		for (const line of lines) {
+			const inkX = inkExtent(ctx, line);
+			const lx = cell.align === 'left' ? inkX.left : cell.align === 'right' ? cw - inkX.right : (cw - inkX.width) / 2 + inkX.left;
+			ctx.fillText(line, x0 + left + lx, y);
+			y += lineH;
+		}
+		ctx.restore();
+	}
+}
+
 const processedImages = new Map<string, HTMLCanvasElement>();
+/** A number per loaded image (there is one Image per src), to tell images apart in cache keys. */
+const imageIds = new WeakMap<HTMLImageElement, number>();
+let nextImageId = 1;
 
 function processImage(el: ImageElement, img: HTMLImageElement, wPx: number, hPx: number, invert: boolean) {
-	const key = `${el.src.length}:${el.src.slice(-64)}:${wPx}x${hPx}:${el.threshold}:${el.dither}:${invert}`;
+	// By the image itself, not by a part of its src: two different files can have the same length
+	// and the same ending, and would then be drawn as the same picture.
+	let id = imageIds.get(img);
+	if (!id) imageIds.set(img, (id = nextImageId++));
+	const key = `${id}:${wPx}x${hPx}:${el.threshold}:${el.dither}:${!!el.colorAsBlack}:${invert}`;
 	const hit = processedImages.get(key);
 	if (hit) return hit;
 	const c = document.createElement('canvas');
@@ -216,7 +351,18 @@ function processImage(el: ImageElement, img: HTMLImageElement, wPx: number, hPx:
 	cx.drawImage(img, 0, 0, c.width, c.height);
 	const d = cx.getImageData(0, 0, c.width, c.height);
 	const gray = new Float32Array(c.width * c.height);
-	for (let i = 0; i < gray.length; i++) gray[i] = d.data[i * 4] * 0.3 + d.data[i * 4 + 1] * 0.59 + d.data[i * 4 + 2] * 0.11;
+	for (let i = 0; i < gray.length; i++) {
+		const R = d.data[i * 4];
+		const G = d.data[i * 4 + 1];
+		const B = d.data[i * 4 + 2];
+		gray[i] = R * 0.3 + G * 0.59 + B * 0.11;
+		if (el.colorAsBlack) {
+			// Darken by saturation: a strong yellow lands near black, white and greys are unchanged,
+			// and pale anti-aliased edges stay light so outlines don't grow.
+			const max = Math.max(R, G, B);
+			gray[i] *= 1 - (max ? (max - Math.min(R, G, B)) / max : 0);
+		}
+	}
 	for (let y = 0; y < c.height; y++) {
 		for (let x = 0; x < c.width; x++) {
 			const i = y * c.width + x;
@@ -231,10 +377,12 @@ function processImage(el: ImageElement, img: HTMLImageElement, wPx: number, hPx:
 					if (x + 1 < c.width) gray[i + c.width + 1] += err / 16;
 				}
 			}
-			const black = on !== invert;
-			const v = black ? 0 : 255;
-			d.data[i * 4] = d.data[i * 4 + 1] = d.data[i * 4 + 2] = v;
-			d.data[i * 4 + 3] = black ? 255 : 0;
+			// Plain: the dark dots in black, the rest clear. Inverted: the negative, every dot opaque
+			// (dark ones white, the rest black), so the picture is its own black box and covers exactly
+			// the dots the plain one does. A box filled behind it would stick out along the edges,
+			// where filling and drawing an image round a partly covered dot differently.
+			d.data[i * 4] = d.data[i * 4 + 1] = d.data[i * 4 + 2] = invert && on ? 255 : 0;
+			d.data[i * 4 + 3] = invert || on ? 255 : 0;
 		}
 	}
 	cx.clearRect(0, 0, c.width, c.height);
@@ -252,7 +400,8 @@ let measureCtx: CanvasRenderingContext2D | null = null;
 
 /**
  * Font size (mm) a fitted text element gets in its box, as drawn at `dpmm`; 0 for other elements
- * and empty text. For sizing a label around its text; fonts must be loaded (prepareAssets).
+ * and empty text. For sizing a label around its text, which is straight; fonts must be loaded
+ * (prepareAssets).
  */
 export function fittedTextSize(el: DesignElement, dpmm: number): number {
 	if (el.type !== 'text' || !el.fit || !el.text.trim()) return 0;
@@ -277,7 +426,19 @@ export function fittedTextWidth(el: DesignElement, dpmm: number): number {
 	return Math.max(0, ...lines.map((l) => Math.max(inkExtent(ctx, l).width, ctx.measureText(l).width))) / dpmm;
 }
 
-function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: number, tone?: CanvasRenderingContext2D): boolean {
+/**
+ * Whether a point is on an element's text, give or take `slack`: in mm, from the top left of the
+ * element's unrotated box. Fonts must be loaded (prepareAssets).
+ */
+export function isOnText(el: TextElement, x: number, y: number, slack: number): boolean {
+	const scale = 8;
+	measureCtx ??= document.createElement('canvas').getContext('2d')!;
+	const { w, h } = contentSize(el);
+	return hitsText(shapeText(measureCtx, el, w * scale, h * scale, scale, textTools), x * scale, y * scale, slack * scale);
+}
+
+/** `dpmm` is the printer's dots per mm, for content laid out in dots; by default a canvas unit is a dot. */
+function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: number, tone?: CanvasRenderingContext2D, dpmm = scale): boolean {
 	const quarter = el.rotation === 90 || el.rotation === 270;
 	const w = (quarter ? el.h : el.w) * scale;
 	const h = (quarter ? el.w : el.h) * scale;
@@ -290,10 +451,12 @@ function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: nu
 	}
 	const invert = !!el.invert;
 	const ink = invert ? '#fff' : '#000';
-	if (invert) {
+	const blackBox = () => {
 		ctx.fillStyle = '#000';
 		ctx.fillRect(0, 0, w, h);
-	}
+	};
+	// An inverted image brings its own black (see processImage).
+	if (invert && el.type !== 'image' && !barcodeError(el, dpmm)) blackBox();
 	switch (el.type) {
 		case 'text':
 			drewTone = drawText(ctx, el, w, h, scale, ink, el.ditherEmoji === false ? undefined : tone);
@@ -324,6 +487,15 @@ function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: nu
 		case 'qr':
 			drawQr(ctx, el.value, w, h, ink);
 			break;
+		case 'barcode': {
+			// One with a problem is left out; the stage and the inspector say why.
+			const layout = layoutBarcode(el, { w: w / scale, h: h / scale }, dpmm);
+			if (!('error' in layout)) drawBarcode(ctx, el, layout, w, h, scale / dpmm, dpmm, pixelGrid(ctx), ink);
+			break;
+		}
+		case 'table':
+			drawTable(ctx, el, w, h, scale, ink);
+			break;
 		case 'image': {
 			const img = images.get(el.src);
 			if (img?.complete && img.naturalWidth) {
@@ -332,7 +504,11 @@ function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: nu
 				const processed = processImage(el, img, Math.round(w * devScale), Math.round(h * devScale), invert);
 				ctx.imageSmoothingEnabled = false;
 				ctx.drawImage(processed, 0, 0, w, h);
-			} else void loadImage(el.src);
+			} else {
+				// Not loaded yet: the box alone stands in for an inverted image, as before.
+				if (invert) blackBox();
+				void loadImage(el.src);
+			}
 			break;
 		}
 	}
@@ -341,12 +517,12 @@ function drawElement(ctx: CanvasRenderingContext2D, el: DesignElement, scale: nu
 	return drewTone;
 }
 
-/** Draw the design with `scale` canvas units per mm onto a white background. */
-export function renderDesign(ctx: CanvasRenderingContext2D, design: Design, widthMm: number, heightMm: number, scale: number) {
+/** Draw the design with `scale` canvas units per mm onto a white background, as a printer with `dpmm` dots per mm lays it out. */
+export function renderDesign(ctx: CanvasRenderingContext2D, design: Design, widthMm: number, heightMm: number, scale: number, dpmm = scale) {
 	ctx.save();
 	ctx.fillStyle = '#fff';
 	ctx.fillRect(0, 0, widthMm * scale, heightMm * scale);
-	for (const el of design.elements) drawElement(ctx, el, scale);
+	for (const el of design.elements) drawElement(ctx, el, scale, undefined, dpmm);
 	ctx.restore();
 }
 

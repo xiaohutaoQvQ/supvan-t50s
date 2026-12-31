@@ -7,6 +7,12 @@
 - [打开汉化版标签打印工作室](https://xiaohutaoqvq.github.io/supvan-t50s/)
 - [打开原项目在线演示](https://khromov.github.io/supvan-katasymbol-printer-web-ui/)
 
+## 功能
+
+支持文字、二维码、一维条码、图片、图标、图形和表格；文字可倾斜或沿弧形、椭圆排列。标签设计可保存在当前浏览器，也可导出或导入 JSON 模板。支持设置打印浓度和位置偏移。
+
+当前上游代码基线：[`fc07ec2`](https://github.com/khromov/supvan-katasymbol-printer-web-ui/commit/fc07ec2ea3ca8ae1c5efef80ed5cf38a4251a617)。升级后新增功能仍需在实际打印机和标签纸上确认效果。
+
 ## 本地运行
 
 需要 Node.js 24：

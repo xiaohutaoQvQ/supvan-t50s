@@ -1,5 +1,6 @@
 import {
 	bluetoothAvailable,
+	familyFromBluetoothName,
 	grantedBluetoothPort,
 	grantedPrinter,
 	openBlePrinter,
@@ -23,8 +24,10 @@ import {
 import { T15_PRINT_DOTS } from '../printer/families/t15';
 import { E11_END_MARGIN_MM, E11_PRINT_DOTS } from '../printer/families/e11';
 import { E12_HEAD_DOTS } from '../printer/families/e12';
+import { SP_HEAD_DOTS } from '../printer/families/sp';
 import { familyOptions } from '../printer/options';
 import type { Family } from '../printer/types';
+import { detectPlatform } from '../platform';
 
 const FAMILY_KEY = 'katasymbol-web:family';
 const LINK_KEY = 'katasymbol-web:link';
@@ -87,17 +90,32 @@ function bluetoothErrorMessage(e: unknown): string {
 	return `无法通过蓝牙连接：${trimDots(raw)}。`;
 }
 
+/**
+ * Desktop Linux: Chrome can't ask BlueZ for an LE connection, so BlueZ may connect these dual-mode
+ * printers over classic Bluetooth, where Web Bluetooth fails (issue #14). Point to Web Serial
+ * instead, except for the E11 and E12, which only have LE.
+ */
+function linuxSerialHint(deviceName: string | undefined): string {
+	if (!deviceName || detectPlatform() !== 'linux' || /CrOS/.test(navigator.userAgent) || !webSerialSupported()) return '';
+	const family = familyFromBluetoothName(deviceName);
+	if (family !== 't5080' && family !== 't15') return '';
+	// The whole address, because the page may already have a query (?quick, ?debug).
+	const url = new URL(location.href);
+	url.searchParams.set('bt', 'serial');
+	return ` 如果 Linux 上仍然无法连接，请在蓝牙设置中配对打印机，重启浏览器并打开 ${url.href}`;
+}
+
 /** Plain-language message for a failed Bluetooth LE (Web Bluetooth) connection. */
-function bleErrorMessage(e: unknown): string {
+function bleErrorMessage(e: unknown, deviceName?: string): string {
 	const err = e as Error & { code?: string };
 	const raw = err?.message ?? String(e);
 	if (err?.code === 'unsupported') return raw;
 	if (/adapter|bluetooth is (off|disabled)|not available/i.test(raw))
 		return '设备蓝牙已关闭或不可用，请打开蓝牙后重试。';
 	if (err?.name === 'NotFoundError' || /no services matching/i.test(raw))
-		return '未找到支持的蓝牙服务。请确认打印机型号，或尝试 USB 连接。';
+		return '未找到支持的蓝牙服务。请确认打印机型号，或尝试 USB 连接。' + linuxSerialHint(deviceName);
 	if (err?.name === 'NetworkError' || /gatt|connect/i.test(raw))
-		return '无法通过蓝牙连接打印机。请检查电源，关闭其他设备上的打印应用后重试。';
+		return '无法通过蓝牙连接打印机。请检查电源，关闭其他设备上的打印应用后重试。' + linuxSerialHint(deviceName);
 	if (err?.code === 'timeout')
 		return '打印机没有通过蓝牙响应，请重新开关打印机后重试。';
 	return `无法通过蓝牙连接：${trimDots(raw)}。`;
@@ -221,6 +239,30 @@ class PrinterStore {
 		return mm > 0 || endMm > 0 ? { acrossX, mm, ...(endMm ? { endMm } : {}) } : null;
 	}
 
+	/**
+	 * What stays blank along each edge of `label` (as it comes, not turned), in mm: the strips from
+	 * `unprintable`, and on the SP and G series the label's padding, which their drivers cut off, plus
+	 * what is wider than the head. The SP prints 2 mm into the padding at the far end of the tape.
+	 */
+	blankEdges(label: LabelSpec): LabelSpec['padding'] {
+		const p = label.padding;
+		if (this.family === 'sp') {
+			const head = SP_HEAD_DOTS / this.dpmm;
+			if (label.paperDirection !== 0) return { left: Math.max(0, label.lengthMm - p.right - head), right: p.right, top: p.top, bottom: Math.max(0, p.bottom - 2) };
+			const side = Math.max(0, (label.widthMm - head) / 2);
+			return { left: p.left, right: Math.max(0, p.right - 2), top: side, bottom: side };
+		}
+		if (this.family === 'g') {
+			const head = this.model ? this.model.headDots / this.dpmm : Infinity;
+			const side = Math.max(0, (label.widthMm - p.top - p.bottom - head) / 2);
+			return { ...p, top: p.top + side, bottom: p.bottom + side };
+		}
+		const dead = this.unprintable(label);
+		const [across, along] = [dead?.mm ?? 0, dead?.endMm ?? 0];
+		const [x, y] = dead?.acrossX ? [across, along] : [along, across];
+		return { left: x, right: x, top: y, bottom: y };
+	}
+
 	setError(message: string | null, detail: string | null = null) {
 		this.error = message;
 		this.errorDetail = message && detail && detail !== message ? detail : null;
@@ -327,7 +369,7 @@ class PrinterStore {
 			this.addLog(`connect failed: ${(e as Error).message}`);
 			this.state = 'disconnected';
 			this.model = null;
-			if (!quiet) this.setError(bleErrorMessage(e), (e as Error).message);
+			if (!quiet) this.setError(bleErrorMessage(e, device.name), (e as Error).message);
 		}
 	}
 
@@ -459,7 +501,8 @@ class PrinterStore {
 		}
 	}
 
-	async print(pages: Bitmap[], label: LabelSpec, opts: { density: number; copies: number; cutType?: number; offsetX?: number; offsetY?: number }) {
+	/** `hasBarcode`: the pages have a barcode on them, which the SP series is told (see SpPrintOptions). */
+	async print(pages: Bitmap[], label: LabelSpec, opts: { density: number; copies: number; cutType?: number; offsetX?: number; offsetY?: number; hasBarcode?: boolean }) {
 		const driver = this.driver;
 		if (!driver) throw new PrinterError('Connect a printer first', 'disconnected');
 		if (this.state === 'printing') throw new PrinterError('Already printing', 'busy');

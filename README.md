@@ -24,7 +24,9 @@
 
 Design and print labels on Katasymbol / Supvan label printers straight from the browser, over USB or Bluetooth.
 A web replacement for the KatasymbolEditor desktop app: add text, icons (all ~1,850 Lucide icons,
-searchable), QR codes, shapes and images, see exactly which dots will print, and print.
+searchable), QR codes, barcodes, shapes, images and tables, tilt text or run it along an arc or around an
+ellipse, edit the label in portrait or landscape, see exactly which dots will print, and print. Designs can be saved as named templates in the browser
+(**Templates** in the header) and exported to / imported from `.json` files.
 
 ```sh
 npm install
@@ -33,6 +35,20 @@ npm run dev        # https://localhost:5173 (self-signed, also on the LAN), open
 
 Click **Connect printer** and pick the SUPVAN "USB Device". After the first time the app reconnects
 automatically. The printer's loaded label is detected (T50/T80 and G series) and the design follows it.
+
+### Tilted and curved text
+
+Select a text element to set how it runs, under **Shape**:
+
+- **Straight**, tilted by any angle with **Tilt**. The box stays upright and the text turns inside it,
+  so give steep text a taller box.
+- **Arc**: **Bend** curves the text up or down, to half a circle at most. It can be tilted too.
+- **Ellipse**: text around an ellipse that fills the box, along its top or its bottom, both readable
+  the right way up. **Position** moves it round; the alignment buttons choose whether it starts, is
+  centred or ends there. With "Fit text to box", **Reaches around** sets how far it may go.
+  **Ellipse text** in the Add panel makes one that follows the edge of a round label.
+
+Text on an arc or ellipse only breaks where you press Enter; each line gets its own curve.
 
 ## Connecting your printer
 
@@ -69,6 +85,14 @@ can use either side:
 Both carry the same `7E 5A` frames (ported from the Katasymbol Android app; see
 `src/lib/printer/families/t5080-bt.ts` and `ble.ts`). Over LE the printer doesn't acknowledge data
 frames. Add `?debug` to the URL to see a copyable protocol log.
+
+**On Linux**, use classic Bluetooth. Chrome can't ask BlueZ for an LE connection there, so BlueZ may
+connect to the printer over classic Bluetooth and Web Bluetooth fails with "Unknown error when
+connecting to the device". Pair the printer (`bluetoothctl`: `pair`, then `trust`), restart Chrome and
+open the app with `?bt=serial` (`&bt=serial` if the address already has a `?`). Reported working with a
+T50M Pro on Ubuntu with BlueZ 5.72 ([#14](https://github.com/khromov/supvan-katasymbol-printer-web-ui/issues/14)). Chrome on Linux has Web
+Bluetooth off by default (`chrome://flags/#enable-web-bluetooth`); while it is off, the app uses
+classic Bluetooth without `?bt=serial`.
 
 ## Bluetooth (E10 / T10 series)
 
@@ -195,7 +219,7 @@ SUPRINT Android app. Models listed only in SupvanEditor are not hardware-tested:
 | T50/T80 (`t5080`)  | T50M, T50M Plus, T50M Pro (incl. the 2026 `1820:207f` revision), T50S, T50i, T50 Max, T80M, T80M Pro, A80 Pro, T80 Max | Encoder byte-identical to the official app; printed on a real T50M Pro (USB `1820:2076`)                       |
 | SP (`sp`)          | SP650, SP650E, SP350, SP750, K68, CS603, XS606                  | Byte-identical encoder; not hardware-tested                                                                    |
 | TP (`tp`, `tp86a`) | TP76i, TP80A, TP86A, TP96, TP56, TP66i, TP76E, TP86E, TP90, XT/CT variants | Byte-identical encoders and full-job report streams in simulation; not hardware-tested                         |
-| G (`g`)            | G11 Pro, G15 Pro, G15 MPro, G15 Max, Q15 Pro, G18 Pro, G21, G21 Pro/Plus, G25, G25M, G25 Plus, Q25, G28, G28 Pro/Plus, CG/XG variants | Byte-identical at 203 dpi; 300 dpi (G25/G28) geometry is a best effort because the official code crashes there |
+| G (`g`)            | G11 Pro, G15 Pro, G15 MPro, G15 Max, Q15 Pro, G18 Pro, G21, G21 Pro/Plus, G25, G25M, G25 Plus, Q25, G28, G28 Pro/Plus, CG/XG variants | Byte-identical at 203 dpi; 300 dpi (G25/G28) geometry is a best effort because the official code crashes there; `npm run test:g` checks that designs print dot for dot |
 | E10/T10 (`t15`)    | E10, T10, T10A, T11, T12, T10 Plus, T10 Pro, T1, A10 Plus, A10 Pro (Bluetooth only) | Ported from SUPRINT 1.5.0 (classic Bluetooth) and the iOS app (BLE); same bytes as SUPRINT in emulation; printed on an E10 over BLE (macOS Chrome) and classic Bluetooth (Android Chrome) |
 | E11 (`e11`)        | E11 (Bluetooth LE only)                                        | Ported from Katasymbol 1.4.29 / SUPRINT 1.5.0 (`G15Print`); same bytes as SUPRINT in emulation; not hardware-tested |
 | E12 (`e12`)        | E12 (Bluetooth LE only)                                        | Ported from supvan-e12 (Python, tested on an E12); buffers identical to it; emulated jobs pass; not yet printed from the browser |
@@ -212,7 +236,22 @@ SUPRINT Android app. Models listed only in SupvanEditor are not hardware-tested:
     these exact settings, so don't replace it with stock LZMA-JS.
 - `src/lib/design/`: the label document model and a canvas renderer. Text, icons, shapes and QR codes
   use the official 180 threshold; emoji are dithered (saturation-aware, outlined) so they keep their
-  shading; images have their own threshold/dither controls.
+  shading; images have their own threshold/dither controls. Table lines are snapped to whole dots.
+  The portrait/landscape toggle edits the label turned a quarter turn (remembered per label); the
+  design is rendered in that frame and the bitmap is turned 90° back onto the label just before
+  printing, so the printer drivers are unchanged.
+  Barcodes (`barcode.ts`: Code 128, EAN-13, EAN-8, UPC-A, Code 39, ITF, ITF-14 and Codabar) are encoded
+  by [JsBarcode](https://github.com/lindell/JsBarcode) and drawn here on whole dots, with every bar an
+  exact multiple of the thinnest one. Content the format can't hold, or a box too small for one dot per
+  bar, prints nothing and the editor says why. `npm run test:barcodes` renders every format at several
+  sizes, positions, print densities and all four rotations in headless Chrome and reads the dots back
+  with an unrelated decoder ([zxing-wasm](https://github.com/Sec-ant/zxing-wasm)).
+  `npm run test:roundtrip` checks that templates survive export and import: it draws a set of designs
+  (`scripts/roundtrip/cases.ts`) in headless Chrome, exports them, imports the files in a new browser
+  profile and compares the editor's canvas pixel by pixel; then it damages the files on purpose to show
+  that a missing element or a shift of one dot is noticed. Images set to white on black are also checked
+  to be the negative of the plain picture and to change nothing around it, and two pictures whose data
+  is alike at both ends must not be drawn as each other. It needs Google Chrome (or `CHROME_PATH`).
 - `src/lib/catalog/`: label catalogs extracted from the official app (`npm run catalog <app.js>`).
   `npm run catalog:download` fetches Supvan's server catalogs (what the Android apps show) into
   `src/lib/catalog/server/`; the E10/T10 list comes from there, as KatasymbolEditor has none.
